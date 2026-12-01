@@ -305,6 +305,26 @@ impl From<BackendError> for SyncError {
 pub struct ClientOptions {
     pub ping_interval: Duration,
     pub pong_timeout: Duration,
+    /// How long one connect may take to open the socket: the TCP connection, TLS and the
+    /// WebSocket upgrade. A connect that has not opened by then fails with
+    /// [`SyncError::Socket`] of kind `Open`, as a socket that cannot open does, and the backend
+    /// tries again on its backoff. `None`, the default, waits as long as the connect takes.
+    ///
+    /// The ping and pong times bound the socket once it is open. This bounds the open itself, so
+    /// a server that takes the connection and never answers the upgrade does not hold the
+    /// client.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use livestore_sync_cf::transport::ClientOptions;
+    ///
+    /// let options = ClientOptions {
+    ///     connect_timeout: Some(Duration::from_secs(30)),
+    ///     ..ClientOptions::default()
+    /// };
+    /// assert_eq!(options.connect_timeout, Some(Duration::from_secs(30)));
+    /// ```
+    pub connect_timeout: Option<Duration>,
     /// Headers for each WebSocket upgrade request, such as `Authorization: Bearer <token>`.
     ///
     /// The client asks for them before every connect, the first one and each reconnect, so a
@@ -353,6 +373,7 @@ impl Default for ClientOptions {
             ping_interval: Duration::from_secs(10),
             pong_timeout: Duration::from_secs(10),
             upgrade_headers: None,
+            connect_timeout: None,
         }
     }
 }
@@ -366,6 +387,7 @@ impl std::fmt::Debug for ClientOptions {
                 "upgrade_headers",
                 &self.upgrade_headers.as_ref().map(|_| "<fn>"),
             )
+            .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
 }
@@ -414,14 +436,7 @@ pub async fn connect_with(
     options: ClientOptions,
 ) -> Result<Client, SyncError> {
     let request = upgrade_request(url, store_id, payload.as_ref(), &options).await?;
-    let (ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|e| match e {
-            tokio_tungstenite::tungstenite::Error::Http(_) => {
-                SyncError::socket(SocketErrorKind::Upgrade, e.to_string())
-            }
-            e => SyncError::socket(SocketErrorKind::Open, e.to_string()),
-        })?;
+    let ws = open_socket(request, options.connect_timeout).await?;
     let (mut sink, mut source) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
@@ -885,6 +900,33 @@ pub(crate) fn sync_url(
         full.push_str(&encode_uri_component(&encode_uri_component(&p.to_string())));
     }
     full
+}
+
+/// Opens the WebSocket for the upgrade request, within `limit` where one is set.
+async fn open_socket(
+    request: ClientRequest,
+    limit: Option<Duration>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    SyncError,
+> {
+    let connect = tokio_tungstenite::connect_async(request);
+    let connected = match limit {
+        Some(limit) => tokio::time::timeout(limit, connect).await.map_err(|_| {
+            SyncError::socket(
+                SocketErrorKind::Open,
+                format!("the socket did not open within {limit:?}"),
+            )
+        })?,
+        None => connect.await,
+    };
+    let (ws, _) = connected.map_err(|e| match e {
+        tokio_tungstenite::tungstenite::Error::Http(_) => {
+            SyncError::socket(SocketErrorKind::Upgrade, e.to_string())
+        }
+        e => SyncError::socket(SocketErrorKind::Open, e.to_string()),
+    })?;
+    Ok(ws)
 }
 
 /// JS `encodeURIComponent`.

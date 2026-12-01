@@ -30,6 +30,14 @@ one. A failing provider fails that connect attempt as a socket that cannot open
 does (offline, retried). TS `makeWsSync` has no such option; its
 `webSocketFactory` is the nearest hook.
 
+## Connect Timeout
+
+`ClientOptions::connect_timeout` bounds how long one connect may take to open the
+socket: the TCP connection, TLS and the WebSocket upgrade. A connect still not
+open at the limit fails as a socket that cannot open does (offline, retried). The
+default, `None`, waits as the connect takes; the ping and pong times bound the
+socket only once it is open. TS `makeWsSync` sets no open timeout either.
+
 ## Verification
 
 `rust/scripts/test-live.sh` runs the transport, sync-loop, ported
@@ -38,3 +46,5 @@ core's test worker; without `LIVESTORE_SYNC_URL` those tests skip.
 `tests/sync_fake.rs` covers the sync loop against an in-process scripted backend.
 `tests/upgrade_headers.rs` covers the upgrade headers against an in-process server
 that records each upgrade request.
+`tests/connect_timeout.rs` covers the connect timeout against an in-process server
+that takes the connection and never answers the upgrade.
