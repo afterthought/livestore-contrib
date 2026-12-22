@@ -31,6 +31,10 @@ pub const PULL_CHUNK_SIZE: usize = 32;
 /// Placeholder for the session id in event args (TS `SessionIdSymbol`), resolved when encoding.
 pub const SESSION_ID_SYMBOL: &str = "__livestore_session_id__";
 
+/// A leader takes a push in parts, so it may have written some of the events.
+const LEADER_STOPPED_MESSAGE: &str =
+    "The leader stopped before it confirmed the last events; some of them may not be on disk";
+
 const REENTRANT_OWNER_MESSAGE: &str = "Reentrant session transition from materialization";
 
 #[derive(Clone, Debug, Default)]
@@ -340,6 +344,9 @@ enum PushState {
         error: RejectedPushError,
         rejected_events: Vec<Event>,
     },
+    /// The leader interrupted the push, which it does only once it has stopped: no push can succeed
+    /// any more. A pull that rebases or ends clears this, and the unconfirmed events are pushed again.
+    LeaderInterrupted,
 }
 
 struct Model {
@@ -367,6 +374,9 @@ enum Message {
     PushRejected {
         operation_id: u64,
         error: RejectedPushError,
+    },
+    PushInterrupted {
+        operation_id: u64,
     },
     PushFailed {
         operation_id: u64,
@@ -575,7 +585,11 @@ impl Processor {
             interruptible(interrupt.clone(), catch_defect(push))
                 .then(move |result| async move {
                     match result {
-                        None | Some(Ok(Err(LeaderPushFailure::Interrupted))) => {}
+                        // The session's own interrupt: it has moved on from this push.
+                        None => {}
+                        Some(Ok(Err(LeaderPushFailure::Interrupted))) => {
+                            p.report(Message::PushInterrupted { operation_id });
+                        }
                         Some(Ok(Ok(()))) => p.report(Message::PushSucceeded { operation_id }),
                         Some(Ok(Err(LeaderPushFailure::Rejected(error)))) => {
                             p.report(Message::PushRejected {
@@ -750,6 +764,9 @@ impl Owner<'_> {
                 operation_id,
                 error,
             } => self.complete_push(operation_id, PushOutcome::Rejected(error)),
+            Message::PushInterrupted { operation_id } => {
+                self.complete_push(operation_id, PushOutcome::Interrupted);
+            }
             Message::PushFailed {
                 operation_id,
                 cause,
@@ -921,7 +938,9 @@ impl Owner<'_> {
         };
         let recovered = matches!(&self.m.push, PushState::AwaitingReconciliation { rejected_events, .. }
             if is_rejected_batch_recovered(rejected_events, &self.m.sync_state.pending));
-        if reconciliation.rebased || recovered {
+        // The pull may have confirmed the events of an interrupted push.
+        let interrupted = matches!(self.m.push, PushState::LeaderInterrupted);
+        if reconciliation.rebased || recovered || interrupted {
             self.m.push = PushState::Idle {
                 queued: self.m.sync_state.pending.clone(),
             };
@@ -978,6 +997,12 @@ impl Owner<'_> {
                     self.m.push = PushState::Idle {
                         queued: queued.clone(),
                     };
+                }
+            }
+            PushOutcome::Interrupted => {
+                self.m.push = PushState::LeaderInterrupted;
+                if matches!(self.m.lifecycle, Lifecycle::Stopping { .. }) {
+                    self.finish_shutdown_unconfirmed();
                 }
             }
             PushOutcome::Rejected(error) => {
@@ -1091,12 +1116,20 @@ impl Owner<'_> {
             return;
         }
         self.outbox.push(Outbox::DrainStarted);
-        if let PushState::AwaitingReconciliation { error, .. } = &self.m.push {
-            let exit = Err(StoreError::Defect(Defect::new(error.clone())));
-            self.outbox.push(Outbox::Job(Job::FinishShutdown { exit }));
-        } else {
-            self.reserve_next_push();
+        match &self.m.push {
+            PushState::AwaitingReconciliation { error, .. } => {
+                let exit = Err(StoreError::Defect(Defect::new(error.clone())));
+                self.outbox.push(Outbox::Job(Job::FinishShutdown { exit }));
+            }
+            PushState::LeaderInterrupted => self.finish_shutdown_unconfirmed(),
+            _ => self.reserve_next_push(),
         }
+    }
+
+    /// Ends a drain that the stopped leader can no longer complete.
+    fn finish_shutdown_unconfirmed(&mut self) {
+        let exit = Err(StoreError::defect(LEADER_STOPPED_MESSAGE));
+        self.outbox.push(Outbox::Job(Job::FinishShutdown { exit }));
     }
 
     fn fail_session(&mut self, cause: StoreError) {
@@ -1138,7 +1171,9 @@ impl Owner<'_> {
             PushState::Idle { queued }
             | PushState::InFlight { queued, .. }
             | PushState::Cancelling { queued, .. } => queued,
-            PushState::AwaitingReconciliation { .. } => return Ok(()),
+            PushState::AwaitingReconciliation { .. } | PushState::LeaderInterrupted => {
+                return Ok(());
+            }
         };
         if reconciling || !propagates(&self.m.lifecycle) {
             return Ok(());
@@ -1337,6 +1372,7 @@ impl Model {
 enum PushOutcome {
     Succeeded,
     Rejected(RejectedPushError),
+    Interrupted,
     Failed(StoreError),
 }
 

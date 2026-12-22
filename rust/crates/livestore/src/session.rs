@@ -65,6 +65,9 @@ impl From<SessionPullItem> for PullItem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LeaderPushFailure {
     Rejected(RejectedPushError),
+    /// The leader dropped the push without an answer because it has stopped or died. The session
+    /// pushes no more after this and fails a drain, so a proxy of a caller's own must answer it only
+    /// where the leader behind it has stopped or died.
     Interrupted,
     Defect(Defect),
 }

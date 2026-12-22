@@ -46,6 +46,7 @@ time. The full table and the test-control mapping are in
 | Deviation | Core contract | Where |
 | --- | --- | --- |
 | Single session, constant leadership | LS.SYS.RT-R04 | [.delta/DELTA-001](./.delta/DELTA-001-single-session.md) |
+| A push the leader interrupts fails the drain | LS.SYS.SYNC.PROC-R03 | [.delta/DELTA-002](./.delta/DELTA-002-leader-interrupted-push.md) |
 | `SQLITE_THREADSAFE=2` (wa-sqlite: `0`) | LS.SYS.RT-R09 | [02-sqlite](./02-sqlite/spec.md#native-deviations) |
 | Only sync-cf; no DO-RPC transport | LS.SYS.SYNC.CF-R02 | [04-sync-cf](./04-sync-cf/spec.md) |
 | No devtools surface | LS-R13 | not realized |
